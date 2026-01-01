@@ -30,18 +30,26 @@ class AssemblySimulator:
     def _initialize_vars(self):
         var_pattern = re.compile(r"^[a-zA-Z_]\w*$")
         for instr in self.tac:
+            instr = instr.strip()
             if "=" in instr and not instr.endswith(":"):
                 left, right = map(str.strip, instr.split("=", 1))
                 if var_pattern.match(left):
                     self.vars[left] = 0
                 tokens = re.findall(r"[a-zA-Z_]\w*", right)
                 for t in tokens:
-                    if not t.isdigit() and t not in self.vars:
+                    if var_pattern.match(t) and t not in self.vars:
                         self.vars[t] = 0
             elif instr.startswith("emit"):
                 arg = instr.split()[1]
                 if var_pattern.match(arg):
                     self.vars[arg] = 0
+            elif instr.startswith("if"):
+                # Extract condition variable from "if t3 == 0 goto L1"
+                m = re.match(r"if\s+(\w+)\s*==", instr)
+                if m:
+                    cond_var = m.group(1)
+                    if var_pattern.match(cond_var) and cond_var not in self.vars:
+                        self.vars[cond_var] = 0
 
     # -----------------------------
     # Allocate register for temp/var
@@ -57,11 +65,19 @@ class AssemblySimulator:
     # -----------------------------
     def _eval_expr(self, expr):
         expr_copy = expr
-        for var in self.vars:
-            expr_copy = re.sub(rf"\b{var}\b", str(self.vars[var]), expr_copy)
-        expr_copy = expr_copy.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+        # Sort variables by length (longest first) to avoid partial replacements
+        sorted_vars = sorted(self.vars.keys(), key=len, reverse=True)
+        for var in sorted_vars:
+            expr_copy = re.sub(rf"\b{re.escape(var)}\b", str(self.vars[var]), expr_copy)
+        expr_copy = expr_copy.replace("&&", " and ").replace("||", " or ")
+        # Handle != before !
+        expr_copy = re.sub(r'(?<![!<>=])!(?!=)', ' not ', expr_copy)
         try:
-            return int(eval(expr_copy))
+            result = eval(expr_copy)
+            # Convert boolean to int
+            if isinstance(result, bool):
+                return 1 if result else 0
+            return int(result)
         except Exception:
             return 0
 
@@ -89,29 +105,25 @@ class AssemblySimulator:
         self.assembly.append(f"{asm_op} {r_dest}, {r_left}, {r_right}")
 
     # -----------------------------
-    # Run the TAC and generate assembly
+    # Generate assembly (no actual jumping - just linear pass)
     # -----------------------------
-    def run(self):
-        i = 0
-        while i < len(self.tac):
-            instr = self.tac[i].strip()
+    def generate_assembly(self):
+        for instr in self.tac:
+            instr = instr.strip()
 
             if not instr or instr.startswith("#"):
                 self.assembly.append(instr)
-                i += 1
                 continue
 
             # label
             if instr.endswith(":"):
                 self.assembly.append(instr)
-                i += 1
                 continue
 
             # goto
             if instr.startswith("goto"):
                 target = instr.split()[1]
                 self.assembly.append(f"jmp {target}")
-                i = self.labels.get(target, i + 1)
                 continue
 
             # conditional jump
@@ -120,24 +132,79 @@ class AssemblySimulator:
                 if m:
                     cond_expr = m.group(1)
                     target = m.group(2)
-                    cond_val = self._eval_expr(cond_expr)
                     r_cond = self._reg(cond_expr)
-                    self.vars[cond_expr] = cond_val
                     self.assembly.append(f"cmp {r_cond}, 0")
-                    self.assembly.append(f"jz {target}" if cond_val == 0 else f"jnz {target}")
-                    if cond_val != 0:
-                        i += 1
-                        continue
-                    i = self.labels.get(target, i + 1)
+                    self.assembly.append(f"jz {target}")
                     continue
 
             # emit
             if instr.startswith("emit"):
                 arg = instr.split()[1]
-                val = self._eval_expr(arg)
                 r_arg = self._reg(arg)
-                self.vars[arg] = val
                 self.assembly.append(f"emit {r_arg}")
+                continue
+
+            # assignment / binary op
+            if "=" in instr:
+                left, right = map(str.strip, instr.split("=", 1))
+                # binary operation?
+                # Use non-greedy match and properly match multi-char operators like ==, !=, <=, >=, &&, ||
+                bin_match = re.match(r"(\S+)\s*(==|!=|<=|>=|&&|\|\||<<|>>|[\+\-\*/<>])\s*(\S+)", right)
+                if bin_match:
+                    arg1, op, arg2 = bin_match.groups()
+                    arg1, arg2 = arg1.strip(), arg2.strip()
+                    self._expr_to_asm(left, (arg1, arg2), op)
+                else:
+                    r_left = self._reg(left)
+                    if right.isdigit() or (right.startswith('-') and right[1:].isdigit()):
+                        self.assembly.append(f"mov {r_left}, {right}")
+                    else:
+                        r_right = self._reg(right)
+                        self.assembly.append(f"mov {r_left}, {r_right}")
+                continue
+
+    # -----------------------------
+    # Simulate execution (for output values)
+    # -----------------------------
+    def simulate(self):
+        i = 0
+        while i < len(self.tac):
+            instr = self.tac[i].strip()
+
+            if not instr or instr.startswith("#") or instr.endswith(":"):
+                i += 1
+                continue
+
+            # goto
+            if instr.startswith("goto"):
+                target = instr.split()[1]
+                i = self.labels.get(target, i + 1)
+                continue
+
+            # conditional jump: if t3 == 0 goto L1
+            if instr.startswith("if"):
+                m = re.match(r"if\s+(.+?)\s*==\s*0\s+goto\s+(\w+)", instr)
+                if m:
+                    cond_expr = m.group(1).strip()
+                    target = m.group(2)
+                    # Get the value of the condition variable
+                    if cond_expr in self.vars:
+                        cond_val = self.vars[cond_expr]
+                    else:
+                        cond_val = self._eval_expr(cond_expr)
+                    if cond_val == 0:
+                        i = self.labels.get(target, i + 1)
+                    else:
+                        i += 1
+                    continue
+
+            # emit
+            if instr.startswith("emit"):
+                arg = instr.split()[1]
+                if arg in self.vars:
+                    val = self.vars[arg]
+                else:
+                    val = self._eval_expr(arg)
                 self.output.append(val)
                 i += 1
                 continue
@@ -145,26 +212,17 @@ class AssemblySimulator:
             # assignment / binary op
             if "=" in instr:
                 left, right = map(str.strip, instr.split("=", 1))
-                # binary operation?
-                bin_match = re.match(r"(.+)\s*([\+\-\*/<>=!&|]+)\s*(.+)", right)
-                if bin_match:
-                    arg1, op, arg2 = bin_match.groups()
-                    arg1, arg2 = arg1.strip(), arg2.strip()
-                    val = self._eval_expr(f"{arg1} {op} {arg2}")
-                    self.vars[left] = val
-                    self._expr_to_asm(left, (arg1, arg2), op)
-                else:
-                    val = self._eval_expr(right)
-                    self.vars[left] = val
-                    r_left = self._reg(left)
-                    if right.isdigit():
-                        self.assembly.append(f"mov {r_left}, {right}")
-                    else:
-                        r_right = self._reg(right)
-                        self.assembly.append(f"mov {r_left}, {r_right}")
+                val = self._eval_expr(right)
+                self.vars[left] = val
                 i += 1
                 continue
 
             i += 1
 
+    # -----------------------------
+    # Run: generate assembly AND simulate for output
+    # -----------------------------
+    def run(self):
+        self.generate_assembly()
+        self.simulate()
         return self.output, self.assembly

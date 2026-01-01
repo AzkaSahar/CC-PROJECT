@@ -122,15 +122,22 @@ if st.button("Run Compiler"):
             st.error(f"Error in Optimizer ❌\n{e}")
 
     # ASSEMBLY / SIMULATION OUTPUT
-    sim = AssemblySimulator(optimized_tac)
-    output, asm = sim.run()
+    try:
+        sim = AssemblySimulator(optimized_tac)
+        output, asm = sim.run()
 
-    with tabs[6]:
-        st.subheader("Assembly-like Instructions")
-        for line in asm:
-            st.text(line)
+        with tabs[6]:
+            st.subheader("Assembly-like Instructions")
+            for line in asm:
+                st.text(line)
 
-        st.subheader("\nProgram Output (emit):")
-        for val in output:
-            st.text(val)
+            st.subheader("Program Output (emit):")
+            if output:
+                for val in output:
+                    st.success(f"Output: {val}")
+            else:
+                st.info("No output (no emit statements executed)")
+    except Exception as e:
+        with tabs[6]:
+            st.error(f"Error in Assembly/Simulation ❌\n{e}")
 
